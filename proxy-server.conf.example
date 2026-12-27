@@ -1,0 +1,23 @@
+# Example configuration. Use it with: proxy-server --config proxy-server.conf
+# Each line is one option from `proxy-server --help`, without the dashes.
+
+port 8080
+
+# Who may use the proxy. Without any of these, only this machine can.
+allow 127.0.0.0/8
+allow ::1
+allow 192.168.0.0/16
+# auth-file /etc/proxy-server/users
+
+# Where they may go. CONNECT, which HTTPS uses, reaches ports 443 and 563 unless changed.
+# connect-port 443
+# connect-port 8443
+# deny-host ads.example.com
+
+# Keep clients out of your own network. Remove what they should be able to reach.
+deny-dest 10.0.0.0/8
+deny-dest 172.16.0.0/12
+deny-dest 192.168.0.0/16
+deny-dest fc00::/7
+
+# log-file /var/log/proxy-server.log
