@@ -1,395 +1,246 @@
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/epoll.h>
-#include <sys/socket.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <thread>
 #include <vector>
 
-#include "include/conn.h"
-#include "src/utils.h"
+#include "src/config.h"
+#include "src/log.h"
+#include "src/net.h"
+#include "src/resolver.h"
+#include "src/worker.h"
 
-constexpr int PORT = 8080;
-constexpr int MAX_EVENTS = 64;
-constexpr int BUF_SIZE = 4096;
+using namespace Proxy;
 
-const char* OK = "HTTP/1.1 200 Connection Established\r\n\r\n";
-const char* BAD_REQUEST = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const char* BAD_GATEWAY = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+using Sockets = std::vector<std::shared_ptr<ListenSocket>>;
 
-using Proxy::Connection;
+static std::string describe(const Address& addr) {
+	std::string ip = Ip::from(addr).str();
+	return (addr.family() == AF_INET6 ? "[" + ip + "]" : ip) + ":" + std::to_string(addr.port());
+}
 
-int set_nonblocking(int fd) {
-	int flags = fcntl(fd, F_GETFL, 0);
-	if (flags == -1)
+// Accepts "8080", ":8080", "10.0.0.1", "10.0.0.1:8080", "::1", "[::1]" and "[::1]:8080".
+static bool parse_listen(const std::string& text, uint16_t default_port, std::vector<Address>& out) {
+	std::string host = text;
+	std::string port;
+	if (text.find_first_not_of("0123456789") == std::string::npos) {
+		host = "";
+		port = text;
+	} else if (text[0] == '[') {
+		auto end = text.find(']');
+		if (end == std::string::npos || (end + 1 < text.size() && text[end + 1] != ':'))
+			return false;
+		host = text.substr(1, end - 1);
+		port = end + 1 < text.size() ? text.substr(end + 2) : "";
+	} else if (std::count(text.begin(), text.end(), ':') == 1) {
+		host = text.substr(0, text.find(':'));
+		port = text.substr(text.find(':') + 1);
+	}
+
+	uint64_t number = default_port;
+	if (!port.empty() && (!parse_number(port, 65535, number) || number == 0))
+		return false;
+	for (const std::string& name : host.empty() ? std::vector<std::string>{"0.0.0.0", "::"} : std::vector<std::string>{host}) {
+		Address addr;
+		if (!parse_numeric_host(name, addr))
+			return false;
+		addr.set_port(static_cast<uint16_t>(number));
+		out.push_back(addr);
+	}
+	return true;
+}
+
+// Returns a socket bound to the address, or -1 with errno set.
+static int bind_socket(const Address& addr, bool share_port) {
+	int fd = open_tcp_socket(addr.family());
+	if (fd < 0)
 		return -1;
-	return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	int on = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	// IPv4 has its own socket. Not every system can serve both from one.
+	if (addr.family() == AF_INET6)
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+	if (share_port)
+		setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+	if (bind(fd, addr.sa(), addr.len) != 0) {
+		int err = errno;
+		close(fd);
+		errno = err;
+		return -1;
+	}
+	return fd;
 }
 
-// Send an error response to the client and mark it for closure.
-static void send_error_and_close(int epfd, Connection* conn, const char* response) {
-	conn->write_buf.insert(conn->write_buf.end(), response, response + strlen(response));
-	conn->closed = true;
-
-	epoll_event ev{};
-	ev.events = EPOLLOUT;
-	ev.data.ptr = conn;
-	epoll_ctl(epfd, EPOLL_CTL_MOD, conn->fd, &ev);
+static std::shared_ptr<ListenSocket> listen_on(const Address& addr, bool share_port) {
+	int fd = bind_socket(addr, share_port);
+	if (fd < 0)
+		return nullptr;
+	auto socket = std::make_shared<ListenSocket>(fd, addr);
+	return listen(fd, 4096) == 0 ? socket : nullptr;
 }
 
-// Cleanly close a connection and its peer (if any).
-// Removes both from epoll, closes fds, and frees memory.
-static void cleanup_connection(int epfd, Connection* conn) {
-	if (!conn)
+// Opens one address for every worker. Linux spreads clients over sockets that share a
+// port. Other systems do not, so there all workers accept from the same socket.
+static bool open_address(const Address& addr, std::vector<Sockets>& workers) {
+#ifdef __linux__
+	// Sharing would also let a second copy of the proxy take half the clients of the
+	// first one, so check that the port is free before sharing it.
+	int probe = bind_socket(addr, false);
+	if (probe < 0)
+		return false;
+	close(probe);
+	for (Sockets& sockets : workers) {
+		sockets.push_back(listen_on(addr, true));
+		if (!sockets.back())
+			return false;
+	}
+#else
+	auto shared = listen_on(addr, false);
+	if (!shared)
+		return false;
+	for (Sockets& sockets : workers)
+		sockets.push_back(shared);
+#endif
+	return true;
+}
+
+static bool open_listeners(const Config& config, std::vector<Sockets>& workers) {
+	std::vector<Address> addresses;
+	std::vector<std::string> entries = config.listen;
+	if (entries.empty())
+		entries.push_back(":" + std::to_string(config.port));
+	for (const std::string& entry : entries) {
+		std::vector<Address> parsed;
+		if (!parse_listen(entry, config.port, parsed)) {
+			Log::error("invalid listen address: " + entry);
+			return false;
+		}
+		addresses.insert(addresses.end(), parsed.begin(), parsed.end());
+	}
+
+	for (const Address& addr : addresses) {
+		if (open_address(addr, workers)) {
+			Log::info("listening on " + describe(addr));
+			continue;
+		}
+		if (addr.family() == AF_INET6 && is_unspecified(Ip::from(addr)) && (errno == EAFNOSUPPORT || errno == EADDRNOTAVAIL)) {
+			Log::info("IPv6 is not available, using IPv4 only");
+			continue;
+		}
+		Log::error("cannot listen on " + describe(addr) + ": " + strerror(errno));
+		return false;
+	}
+	return !workers.front().empty();
+}
+
+// Each client needs up to two sockets, and the usual limit of 256 or 1024 is far too low.
+static void raise_file_limit(Config& config) {
+	const rlim_t spare = 1024;
+	rlimit limit{};
+	if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
 		return;
-
-	Connection* peer = conn->peer;
-
-	// Unlink peers
-	if (peer) {
-		peer->peer = nullptr;
-	}
-
-	// Remove and close this connection
-	epoll_ctl(epfd, EPOLL_CTL_DEL, conn->fd, nullptr);
-	close(conn->fd);
-	delete conn;
-
-	// Also close the peer
-	if (peer) {
-		peer->closed = true;
-		epoll_ctl(epfd, EPOLL_CTL_DEL, peer->fd, nullptr);
-		close(peer->fd);
-		delete peer;
+	rlim_t wanted = static_cast<rlim_t>(config.max_connections) * 2 + spare;
+	if (limit.rlim_cur >= wanted)
+		return;
+	rlim_t before = limit.rlim_cur;
+	limit.rlim_cur = std::min(wanted, limit.rlim_max);
+	if (setrlimit(RLIMIT_NOFILE, &limit) != 0)
+		limit.rlim_cur = before;
+	if (limit.rlim_cur < wanted) {
+		rlim_t usable = limit.rlim_cur > 2 * spare ? limit.rlim_cur - spare : limit.rlim_cur / 2;
+		config.max_connections = std::max(1, static_cast<int>(usable / 2));
+		Log::warn("open file limit is " + std::to_string(limit.rlim_cur) + ", so max-connections is lowered to " + std::to_string(config.max_connections));
 	}
 }
 
-int main() {
-	// listening socket
-	int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (listen_fd < 0) {
-		perror("socket");
-		return 1;
-	}
+// Sent by the process to itself once every worker has stopped.
+constexpr int WORKERS_DONE = SIGUSR1;
 
-	int opt = 1;
-	setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = INADDR_ANY;
-	addr.sin_port = htons(PORT);
-
-	if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-		perror("bind");
-		return 1;
-	}
-
-	if (listen(listen_fd, 128) < 0) {
-		perror("listen");
-		return 1;
-	}
-
-	set_nonblocking(listen_fd);
-
-	// create epoll instance
-	int epfd = epoll_create1(0);
-	if (epfd < 0) {
-		perror("epoll_create1");
-		return 1;
-	}
-
-	epoll_event ev{};
-	ev.events = EPOLLIN;
-	ev.data.fd = listen_fd;
-	epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev);
-
-	epoll_event events[MAX_EVENTS];
-	char buffer[BUF_SIZE];
-
-	std::cout << "Server listening on port " << PORT << "\n";
-
-	// event loop
-	while (true) {
-		int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			perror("epoll_wait");
+int main(int argc, char** argv) {
+	Config config;
+	std::string error;
+	switch (load_config(argc, argv, config, error)) {
+		case ConfigResult::Exit:
+			return 0;
+		case ConfigResult::Error:
+			std::cerr << "proxy-server: " << error << "\nTry --help for the list of options.\n";
+			return 2;
+		case ConfigResult::Ok:
 			break;
-		}
-
-		for (int i = 0; i < n; i++) {
-			// listening socket event
-			if (events[i].data.fd == listen_fd) {
-				while (true) {
-					sockaddr_in client{};
-					socklen_t len = sizeof(client);
-					int client_fd = accept(listen_fd, (sockaddr*)&client, &len);
-
-					if (client_fd < 0) {
-						if (errno == EAGAIN || errno == EWOULDBLOCK)
-							break;
-						perror("accept");
-						break;
-					}
-
-					set_nonblocking(client_fd);
-
-					Connection* conn = new Connection{};
-					conn->fd = client_fd;
-
-					epoll_event cev{};
-					cev.events = EPOLLIN;
-					cev.data.ptr = conn;
-
-					epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &cev);
-				}
-				continue;
-			}
-
-			// client/upstream socket event
-			Connection* conn =
-			    static_cast<Connection*>(events[i].data.ptr);
-			int fd = conn->fd;
-
-			// drain write buffer if EPOLLOUT is set
-			if (events[i].events & EPOLLOUT) {
-				// check for in-progress connection with server
-				if (conn->is_upstream && conn->connect_in_progress) {
-					int err = 0;
-					socklen_t len = sizeof(err);
-
-					if (getsockopt(conn->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
-						// connect failed — send 502 to client
-						conn->connect_in_progress = false;
-						if (conn->peer) {
-							send_error_and_close(epfd, conn->peer, BAD_GATEWAY);
-							conn->peer->peer = nullptr;
-							conn->peer = nullptr;
-						}
-						conn->closed = true;
-						epoll_ctl(epfd, EPOLL_CTL_DEL, conn->fd, nullptr);
-						close(conn->fd);
-						delete conn;
-						continue;
-					}
-
-					// connect succeeded
-					conn->connect_in_progress = false;
-
-					// send 200 Connection Established to client ONLY for CONNECT tunnels
-					if (conn->peer->is_connect_method) {
-						conn->peer->write_buf.insert(
-						    conn->peer->write_buf.end(), OK, OK + strlen(OK));
-
-						// enable EPOLLOUT on client to flush 200
-						epoll_event cev{};
-						cev.events = EPOLLIN | EPOLLOUT;
-						cev.data.ptr = conn->peer;
-						epoll_ctl(epfd, EPOLL_CTL_MOD, conn->peer->fd, &cev);
-					} else {
-						// for standard HTTP, just ensure client is watching for input
-						epoll_event cev{};
-						cev.events = EPOLLIN;
-						cev.data.ptr = conn->peer;
-						epoll_ctl(epfd, EPOLL_CTL_MOD, conn->peer->fd, &cev);
-					}
-
-					// now enable EPOLLIN on upstream
-					epoll_event uev{};
-					uev.events = EPOLLIN;
-					uev.data.ptr = conn;
-					epoll_ctl(epfd, EPOLL_CTL_MOD, conn->fd, &uev);
-				}
-
-				while (!conn->write_buf.empty()) {
-					ssize_t w = write(fd, conn->write_buf.data(), conn->write_buf.size());
-
-					if (w > 0) {
-						conn->write_buf.erase(conn->write_buf.begin(), conn->write_buf.begin() + w);
-					} else if (w == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
-						// write returned 0 or would block — try again later
-						break;
-					} else {
-						perror("write");
-						conn->closed = true;
-						break;
-					}
-				}
-
-				// if write buffer is drained, disarm EPOLLOUT
-				if (conn->write_buf.empty() && !conn->closed) {
-					epoll_event wev{};
-					wev.events = EPOLLIN;
-					wev.data.ptr = conn;
-					epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &wev);
-				}
-
-				// if we marked it closed during error response drain, finish the cleanup
-				if (conn->closed && conn->write_buf.empty()) {
-					epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
-					close(fd);
-					delete conn;
-					continue;
-				}
-			}
-
-			// read loop
-			while (true) {
-				ssize_t bytes = read(fd, buffer, BUF_SIZE);
-
-				if (bytes > 0) {
-					bool just_paired = false;
-
-					if (!conn->peer) {
-						Proxy::HostPort hp = Proxy::Utils::parse_request_target(buffer);
-
-						// Handle parse errors
-						if (hp.error) {
-							fprintf(stderr, "parse error: %s\n", hp.error_msg.c_str());
-							send_error_and_close(epfd, conn, BAD_REQUEST);
-							break;
-						}
-
-						conn->is_connect_method = hp.is_connect;
-
-						// create upstream socket
-						int upstream_fd = socket(AF_INET, SOCK_STREAM, 0);
-						if (upstream_fd < 0) {
-							perror("socket");
-							send_error_and_close(epfd, conn, BAD_GATEWAY);
-							break;
-						}
-
-						set_nonblocking(upstream_fd);
-
-						// resolve domain
-						addrinfo hints{}, *res = nullptr;
-						hints.ai_family = AF_INET;
-						hints.ai_socktype = SOCK_STREAM;
-						int dns_rc = getaddrinfo(hp.host.c_str(), std::to_string(hp.port).c_str(), &hints, &res);
-
-						if (dns_rc != 0 || !res) {
-							fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(dns_rc));
-							close(upstream_fd);
-							if (res) freeaddrinfo(res);
-							send_error_and_close(epfd, conn, BAD_GATEWAY);
-							break;
-						}
-
-						sockaddr_in upstream_addr = *(sockaddr_in*)res->ai_addr;
-						freeaddrinfo(res);
-
-						// create upstream connection object
-						Connection* upstream = new Connection{};
-						upstream->fd = upstream_fd;
-						upstream->is_upstream = true;
-						upstream->connect_in_progress = true;
-
-						// pair client <-> upstream
-						conn->peer = upstream;
-						upstream->peer = conn;
-						just_paired = true;
-
-						int connect_rc = connect(
-						    upstream_fd,
-						    (sockaddr*)&upstream_addr,
-						    sizeof(upstream_addr));
-
-						if (connect_rc == 0) {
-							// connected immediately
-							upstream->connect_in_progress = false;
-
-							if (conn->is_connect_method) {
-								conn->write_buf.insert(conn->write_buf.end(), OK, OK + strlen(OK));
-								epoll_event cev{};
-								cev.events = EPOLLIN | EPOLLOUT;
-								cev.data.ptr = conn;
-								epoll_ctl(epfd, EPOLL_CTL_MOD, conn->fd, &cev);
-							}
-
-							epoll_event uev{};
-							uev.events = EPOLLIN;
-							uev.data.ptr = upstream;
-							epoll_ctl(epfd, EPOLL_CTL_ADD, upstream_fd, &uev);
-
-						} else if (connect_rc < 0 && errno == EINPROGRESS) {
-							// connection in progress, arm EPOLLOUT
-							upstream->connect_in_progress = true;
-							epoll_event uev{};
-							uev.events = EPOLLOUT;
-							uev.data.ptr = upstream;
-							epoll_ctl(epfd, EPOLL_CTL_ADD, upstream_fd, &uev);
-
-						} else {
-							perror("connect");
-							// Unlink and clean up the upstream
-							conn->peer = nullptr;
-							upstream->peer = nullptr;
-							close(upstream_fd);
-							delete upstream;
-							send_error_and_close(epfd, conn, BAD_GATEWAY);
-							break;
-						}
-					}
-
-					if (conn->peer) {
-						// If we just paired and it's CONNECT, do NOT forward the buffer.
-						// If we just paired and it's NOT CONNECT (HTTP), we MUST rewrite & forward.
-						// If we were already paired, we always forward.
-						if (!just_paired || !conn->is_connect_method) {
-							if (just_paired && !conn->is_connect_method) {
-								// Rewrite absolute-URI to relative for origin server
-								std::vector<char> rewritten =
-								    Proxy::Utils::rewrite_request(buffer, bytes);
-								conn->peer->write_buf.insert(
-								    conn->peer->write_buf.end(),
-								    rewritten.begin(), rewritten.end());
-							} else {
-								conn->peer->write_buf.insert(
-								    conn->peer->write_buf.end(), buffer, buffer + bytes);
-							}
-
-							// arm EPOLLOUT on the peer
-							epoll_event pev{};
-							pev.events = EPOLLIN | EPOLLOUT;
-							pev.data.ptr = conn->peer;
-							epoll_ctl(epfd, EPOLL_CTL_MOD, conn->peer->fd, &pev);
-						}
-					}
-				} else if (bytes == 0) {
-					// Peer closed — clean up both sides
-					cleanup_connection(epfd, conn);
-					conn = nullptr;
-					break;
-				} else {
-					if (errno == EAGAIN || errno == EWOULDBLOCK)
-						break;
-					perror("read");
-					cleanup_connection(epfd, conn);
-					conn = nullptr;
-					break;
-				}
-			}
-
-			// If conn was cleaned up inside the read loop, skip the post-loop check
-			if (!conn)
-				continue;
-
-			// Handle deferred close (e.g. after send_error_and_close scheduled a write)
-			if (conn->closed && conn->write_buf.empty()) {
-				cleanup_connection(epfd, conn);
-			}
-		}
+	}
+	if (!Log::open(config.log_file, config.log_level)) {
+		std::cerr << "proxy-server: cannot open " << config.log_file << ": " << strerror(errno) << "\n";
+		return 1;
 	}
 
-	close(listen_fd);
-	close(epfd);
-	return 0;
+	// Writing to a closed connection must be an error, not the end of the process.
+	signal(SIGPIPE, SIG_IGN);
+	// Threads inherit this mask, so only the loop at the bottom receives these.
+	sigset_t signals;
+	sigemptyset(&signals);
+	for (int sig : {SIGINT, SIGTERM, SIGHUP, WORKERS_DONE})
+		sigaddset(&signals, sig);
+	pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+	raise_file_limit(config);
+	size_t threads = config.threads > 0 ? config.threads : std::max(1u, std::thread::hardware_concurrency());
+	std::vector<Sockets> sockets(threads);
+	if (!open_listeners(config, sockets))
+		return 1;
+	if (config.allow.empty() && config.users.empty())
+		Log::warn("only clients on this machine are served; use --allow or --auth-file to let others in");
+
+	Resolver resolver(config.dns_threads);
+	std::atomic<int> connections{0};
+	std::vector<std::unique_ptr<Worker>> workers;
+	for (Sockets& own : sockets)
+		workers.push_back(std::make_unique<Worker>(config, resolver, connections, own));
+	sockets.clear();
+	std::vector<std::thread> running;
+	for (auto& worker : workers)
+		running.emplace_back([&worker] {
+			worker->run();
+		});
+	Log::info("started with " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"));
+
+	bool stopping = false;
+	std::thread finisher;
+	while (true) {
+		int sig = 0;
+		if (sigwait(&signals, &sig) != 0)
+			continue;
+		if (sig == SIGHUP) {
+			if (!Log::reopen())
+				Log::error(std::string("cannot reopen the log file: ") + strerror(errno));
+			continue;
+		}
+		if (sig == WORKERS_DONE) {
+			if (!stopping)
+				continue;
+			finisher.join();
+			Log::info("stopped");
+			return 0;
+		}
+		if (stopping) {
+			Log::warn("stopping now");
+			_exit(1);
+		}
+		stopping = true;
+		Log::info("stopping");
+		for (auto& worker : workers)
+			worker->stop();
+		// Wait for the workers elsewhere, so that a second signal can still cut it short.
+		finisher = std::thread([&running] {
+			for (std::thread& thread : running)
+				thread.join();
+			kill(getpid(), WORKERS_DONE);
+		});
+	}
 }

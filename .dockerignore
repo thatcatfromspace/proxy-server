@@ -1,0 +1,4 @@
+.git
+build
+proxy-server
+*.o
